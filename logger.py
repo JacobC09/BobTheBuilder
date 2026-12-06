@@ -84,4 +84,5 @@ class Logger:
     def build(self, *message: object, num: int | None, denom: int | None=None) -> None:
         self.log(*message, prefix=("BUILD" if None in (num, denom) else f"{num}/{denom}"), color=self.build_color, time=self.timestamps)
 
+
 log = Logger()

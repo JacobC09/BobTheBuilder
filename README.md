@@ -101,6 +101,14 @@ project.configure(
     static=False,
 )
 
+# Link libraries
+project.link_library(
+    "vendor/raylib/lib/raylib.lib",
+    includes=["vendor/raylib/include"],
+    system_libraries=["opengl32", "gdi32", "winmm", "user32", "shell32"],
+)
+
+
 project.define("APP_VERSION_MAJOR", 1)  # Adds -D APP_VERSION_MAJOR=1.
 
 # Override settings for the built-in profiles.

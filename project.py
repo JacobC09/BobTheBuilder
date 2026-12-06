@@ -401,7 +401,7 @@ class Project:
             "debug": {"optimization": "none", "debug": True},
             "release": {"optimization": "speed", "debug": False},
         }
-        self.tasks: dict[str, Callable] = {}
+        
         self._active_build_dir: ContextVar[Path | None] = ContextVar("active_build_dir", default=None)
 
         self._before_build: list[Callable] = []
@@ -470,6 +470,28 @@ class Project:
 
         return self
 
+    def link_library(
+        self,
+        library: str | Path,
+        *,
+        includes: str | list[str] = (),
+        system_libraries: list[str] = (),
+    ):
+        library_path = self.root / library
+        if not library_path.is_file():
+            log.error(f"Library file not found: {library_path}")
+
+        config = self.build_config
+        current_includes = (
+            [config.includes] if isinstance(config.includes, str) else config.includes
+        )
+
+        return self.configure(
+            includes=[*current_includes, *includes],
+            directories=[str(library_path.parent), *config.directories],
+            libraries=[library_path.stem, *config.libraries, *system_libraries],
+        )
+
     def define(self, name: str, value=None):
         definition = name if value is None else f"{name}={value}"
         self.build_config.definitions.append(definition)
@@ -533,10 +555,6 @@ class Project:
             shutil.copytree(source, destination, dirs_exist_ok=True)
         except OSError as error:
             log.error(f"Could not copy assets from {source} to {destination}: {error}")
-
-    def task(self, function: Callable):
-        self.tasks[function.__name__] = function
-        return function
 
     def build(self, profile: str | None = None) -> Path:
         if self.clear_output: clear_screen()
@@ -653,7 +671,7 @@ class Project:
             link_objects(
                 objects, executable, linker_flags, compiler=compiler, root=self.root,
                 build_started=build_started,
-                show_commands=False
+                show_commands=self.show_commands
             )
             outputs[output_key] = link_state
             state_file.write_text(
