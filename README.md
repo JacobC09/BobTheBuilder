@@ -21,11 +21,17 @@ Create `build.py` in your C++ project's root:
 ```python
 from BobTheBuilder import Project
 
-project = Project(name="Hello", version="0.1.0", show_commands=True)
-project.configure(sources="src/**/*.cpp", includes=["include"])
+project = Project(
+    name="Hello",
+    version="0.1.0", 
+)
 
-if __name__ == "__main__":
-    project.cli()
+project.configure(
+    sources="src/**/*.cpp", 
+    includes=["include"]
+)
+
+project.cli()
 ```
 
 Create `src/main.cpp`:
@@ -57,7 +63,11 @@ The debug and release profiles write to `build/debug` and `build/release` respec
 Add this before the `project.cli()` call in `build.py`:
 
 ```python
-project.profile("checked", warnings="normal", warnings_as_errors=True)
+project.profile(
+    "checked", 
+    warnings="normal", 
+    warnings_as_errors=True
+)
 ```
 
 Build it with `python build.py build checked`. Use `project.configure_debug(...)` and `project.configure_release(...)` to customize the built-in profiles.
