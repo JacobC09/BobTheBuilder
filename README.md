@@ -17,6 +17,31 @@ python -m pip install --user -e .
 
 In a virtual environment, use `python -m pip install -e .`.
 
+## vcpkg dependencies
+
+With vcpkg on your PATH or `VCPKG_ROOT` set to its installation directory, list
+the packages you need in `build.py`:
+
+```python
+project.configure(vcpkg_packages=["raylib"], libraries=["raylib"])
+```
+
+Build or run as usual. JakeBuild installs missing packages automatically before compiling.
+JakeBuild generates the manifest and shares one project-local installation
+between profiles with the same package list and target and host triplets. To install the
+dependencies for a profile ahead of time, run `python build.py deps <profile>`.
+
+JakeBuild selects a target triplet from the compiler target. Set
+`vcpkg_triplet="x64-windows-static"` to override it, for example.
+vcpkg chooses the host triplet for build-time tools. If your setup needs a
+specific host triplet, add `vcpkg_host_triplet="x64-windows"` to `project.configure(...)`.
+
+JakeBuild adds the installed header and library search paths for the active
+profile. Use `libraries` or `linker_flags` for compiled libraries and
+`definitions` for any macros a package requires.
+For versioned library filenames, a pattern such as `boost_json-*.lib` in
+`libraries` must match exactly one file in the active vcpkg library directory.
+
 ## Example `build.py`
 
 Bare Bones Implimentation
@@ -149,5 +174,9 @@ Debug builds go in `build/debug/` and release builds go in `build/release/`.
 | `python build.py rebuild debug` | Clean and rebuild the debug profile. |
 | `python build.py clean debug` | Remove the debug build output. |
 | `python build.py debug` | Build and launch LLDB. |
+| `python build.py format` | Format the default profile's configured C/C++ sources and project headers in place. |
 | `python build.py vscode` | Generate VS Code build and launch configurations for the Windows debugger. |
+
+Formatting requires `clang-format` on PATH and uses the applicable
+`.clang-format` file. Pass a profile name to format that profile's files.
 

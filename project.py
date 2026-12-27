@@ -3,17 +3,23 @@ import json
 import os
 import platform
 import re
+import shlex
 import subprocess
 import shutil
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextvars import ContextVar
 from itertools import islice
 from pathlib import Path
 from dataclasses import dataclass, field, fields, replace
+from fnmatch import fnmatch
 from time import perf_counter
 from typing import Callable, Literal
 from .logger import log, Color
+from .vcpkg import dependency_paths, install_dependencies
 from .vscode import write_vscode_configuration
+
+
+def format_command(command: list[str]) -> str:
+    return subprocess.list2cmdline(command) if os.name == "nt" else shlex.join(command)
 
 
 def clear_screen():
@@ -68,6 +74,9 @@ class BuildConfig:
     directories: list[str] = field(default_factory=list)
     linker_flags: list[str] = field(default_factory=list)
     static: bool = False
+    vcpkg_packages: list[str] = field(default_factory=list)
+    vcpkg_triplet: str | None = None
+    vcpkg_host_triplet: str | None = None
 
 
 def read_build_state(path: Path) -> dict:
@@ -82,6 +91,10 @@ def normalize_build_options(options: dict) -> dict:
     options = options.copy()
     if isinstance(options.get("sources"), str):
         options["sources"] = [options["sources"]]
+    if "vcpkg_packages" in options:
+        if not isinstance(options["vcpkg_packages"], (list, tuple)):
+            log.error("vcpkg_packages must be a list of package names")
+        options["vcpkg_packages"] = list(options["vcpkg_packages"])
     unknown = options.keys() - {item.name for item in fields(BuildConfig)}
     if unknown:
         log.error(f"Unknown build options: {', '.join(sorted(unknown))}")
@@ -131,14 +144,26 @@ def get_compile_flags(config: BuildConfig) -> list[str]:
     return flags
 
 
-def get_linker_flags(config: BuildConfig) -> list[str]:
+def get_linker_flags(config: BuildConfig, *, vcpkg_library_dir: Path | None = None) -> list[str]:
     flags = common_flags(config)
 
     if config.debug: flags.append("-g")
     if config.static: flags.append("-static")
 
     flags.extend(f"-L{path}" for path in config.directories)
-    flags.extend(f"-l{lib}" for lib in config.libraries)
+    for library in config.libraries:
+        if vcpkg_library_dir is None or not any(char in library for char in "*?["):
+            flags.append(f"-l{library}")
+            continue
+
+        matches = sorted(
+            path for path in vcpkg_library_dir.iterdir()
+            if path.is_file() and fnmatch(path.name, library)
+        ) if vcpkg_library_dir.is_dir() else []
+        if len(matches) != 1:
+            names = ", ".join(path.name for path in matches) or "none"
+            log.error(f"Expected one vcpkg library matching '{library}' in {vcpkg_library_dir}. Matches: {names}")
+        flags.append(str(matches[0]))
     flags.extend(config.linker_flags)
 
     return flags
@@ -204,34 +229,28 @@ def compile_object(
         compiler,
         *flags,
         "-MMD",
-        "-MF", str(depfile),
-        "-MT", "object",
-        "-c", str(source),
-        "-o", str(output),
-    ]
-    
-    printed_command = [
-        compiler,
-        *flags,
-        "-MMD",
         "-MF", str(depfile.relative_to(root)),
         "-MT", "object",
         "-c", str(source.relative_to(root)),
         "-o", str(output.relative_to(root)),
     ]
-
-    result = CompileResult(source.relative_to(root), " ".join(printed_command))
+    
+    result = CompileResult(source.relative_to(root), format_command(command))
 
     try:
-        process = subprocess.run(
-            command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            text=True, errors="replace",
-        )
+        # Windows Clang uses the console handle to color its diagnostics.
+        if os.name == "nt" and os.isatty(2):
+            process = subprocess.run(command, cwd=root)
+        else:
+            process = subprocess.run(
+                command, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace",
+            )
     except OSError as error:
         result.error = f"Could not start compiler for {result.source}: {error}"
         return result
 
-    result.diagnostics = process.stdout
+    result.diagnostics = process.stdout or ""
     if process.returncode != 0:
         output.unlink(missing_ok=True)
         depfile.unlink(missing_ok=True)
@@ -341,20 +360,13 @@ def link_objects(
 
     command = [
         compiler,
-        *map(str, objects),
+        *[str(obj.relative_to(root)) for obj in objects],
         *flags,
-        "-o", str(output)
+        "-o", str(output.relative_to(root))
     ]
 
     if show_commands:
-        printed_command = [
-            compiler,
-            *(str(obj.relative_to(root)) for obj in objects),
-            *flags,
-            "-o", str(output.relative_to(root))
-        ]
-
-        log.log(Color.paint(" ".join(printed_command), Color.GRAY), prefix="COMMAND", color=Color.GRAY)
+        log.log(Color.paint(format_command(command), Color.GRAY), prefix="COMMAND", color=Color.GRAY)
 
 
     try:
@@ -402,7 +414,7 @@ class Project:
             "release": {"optimization": "speed", "debug": False},
         }
         
-        self._active_build_dir: ContextVar[Path | None] = ContextVar("active_build_dir", default=None)
+        self._active_build_dir: Path | None = None
 
         self._before_build: list[Callable] = []
         self._after_build: list[Callable] = []
@@ -442,6 +454,9 @@ class Project:
         directories: list[str] | None = None,
         linker_flags: list[str] | None = None,
         static: bool | None = None,
+        vcpkg_packages: list[str] | None = None,
+        vcpkg_triplet: str | None = None,
+        vcpkg_host_triplet: str | None = None,
         output: str | None = None
     ):
         options = {
@@ -463,6 +478,9 @@ class Project:
             "directories": directories,
             "linker_flags": linker_flags,
             "static": static,
+            "vcpkg_packages": vcpkg_packages,
+            "vcpkg_triplet": vcpkg_triplet,
+            "vcpkg_host_triplet": vcpkg_host_triplet,
             "output": output,
         }
         overrides = {key: value for key, value in options.items() if value is not None}
@@ -528,7 +546,7 @@ class Project:
 
     def get_build_dir(self, profile: str | None = None) -> Path:
         """Return a profile's output directory, using the active profile inside hooks."""
-        active = self._active_build_dir.get()
+        active = self._active_build_dir
         if profile is None and active is not None:
             return active
         return self.build_dir / self._profile_name(profile)
@@ -563,11 +581,12 @@ class Project:
         build_dir = self.get_build_dir(profile)
         if build_dir.resolve() != self.build_dir.resolve() / profile:
             log.error(f"Profile directory must not redirect elsewhere: {build_dir}")
-        active = self._active_build_dir.set(build_dir)
+        previous_build_dir = self._active_build_dir
+        self._active_build_dir = build_dir
         try:
             return self._build(profile, build_dir)
         finally:
-            self._active_build_dir.reset(active)
+            self._active_build_dir = previous_build_dir
 
     def _executable_path(self, config: BuildConfig, build_dir: Path) -> Path:
         output_name = config.output or self.name.strip() or "main"
@@ -579,6 +598,114 @@ class Project:
         if output_path == profile_dir or not output_path.is_relative_to(profile_dir):
             log.error(f"Executable output must be inside the profile directory: {executable}")
         return executable
+
+    def _vcpkg_paths(self, config: BuildConfig, compiler: str):
+        return dependency_paths(
+            self.build_dir, self.root, compiler, get_compile_flags(config),
+            config.vcpkg_packages, config.vcpkg_triplet,
+            host_triplet=config.vcpkg_host_triplet,
+        )
+
+    def deps(self, profile: str | None = None) -> None:
+        profile = self._profile_name(profile)
+        config = self.get_build_config(profile)
+        if not config.vcpkg_packages:
+            log.info("No vcpkg packages configured")
+            return
+        compiler = shutil.which(self.compiler) if config.vcpkg_triplet is None else self.compiler
+        if compiler is None:
+            log.error(f"Compiler not found: {self.compiler}")
+        directory, manifest, triplet = self._vcpkg_paths(config, compiler)
+        install_dependencies(directory, manifest, triplet, host_triplet=config.vcpkg_host_triplet)
+
+    def _vcpkg_build_config(self, config: BuildConfig, compiler: str, profile: str) -> tuple[BuildConfig, Path]:
+        directory, manifest, triplet = self._vcpkg_paths(config, compiler)
+        installed = directory / "vcpkg_installed"
+        if not (directory / "installed").is_file() or not (installed / "vcpkg" / "status").is_file():
+            log.info(f"vcpkg packages are missing for {profile}. Installing now.")
+            log.info(f"Using vcpkg triplet {triplet}")
+            install_dependencies(directory, manifest, triplet, host_triplet=config.vcpkg_host_triplet)
+
+        package_dir = installed / triplet
+        library_dir = package_dir / "debug" / "lib" if config.debug else package_dir / "lib"
+        includes = [config.includes] if isinstance(config.includes, str) else config.includes
+        return replace(
+            config,
+            includes=[*includes, str(package_dir / "include")],
+            directories=[*config.directories, str(library_dir)],
+        ), library_dir
+
+    def _run_environment(self, profile: str | None) -> dict[str, str] | None:
+        config = self.get_build_config(profile)
+        if not config.vcpkg_packages:
+            return None
+        compiler = shutil.which(self.compiler)
+        if compiler is None:
+            log.error(f"Compiler not found: {self.compiler}")
+        directory, _, triplet = self._vcpkg_paths(config, compiler)
+        package_dir = directory / "vcpkg_installed" / triplet
+        binaries = package_dir / "debug" if config.debug else package_dir
+        variable, folder = (
+            ("PATH", "bin") if self.windows else
+            ("DYLD_LIBRARY_PATH", "lib") if self.macos else ("LD_LIBRARY_PATH", "lib")
+        )
+        environment = os.environ.copy()
+        environment[variable] = os.pathsep.join(
+            filter(None, (str(binaries / folder), environment.get(variable)))
+        )
+        return environment
+
+    def _source_files(self, config: BuildConfig) -> list[Path]:
+        patterns = [config.sources] if isinstance(config.sources, str) else config.sources
+        return sorted({
+            file for pattern in patterns for file in self.root.glob(pattern) if file.is_file()
+        })
+
+    def format(self, profile: str | None = None) -> None:
+        formatter = shutil.which("clang-format")
+        if formatter is None:
+            log.error("clang-format not found on PATH")
+
+        config = self.get_build_config(profile)
+        headers = {".h", ".hh", ".hpp", ".hxx", ".inl", ".ipp", ".tpp"}
+        extensions = headers | {".c", ".cc", ".cpp", ".cxx", ".c++", ".cppm", ".ixx"}
+        build_dir = self.build_dir.resolve()
+        output_dirs = (
+            [self.get_build_dir(name).resolve() for name in self.profiles]
+            if build_dir == self.root else [build_dir]
+        )
+
+        def is_project_file(path: Path) -> bool:
+            return path.is_relative_to(self.root) and not any(
+                path.is_relative_to(directory) for directory in output_dirs
+            )
+
+        sources = {
+            path.resolve() for path in self._source_files(config) if path.suffix.lower() in extensions
+        }
+        sources = {path for path in sources if is_project_file(path)}
+        candidates = set(sources)
+        for directory in {path.parent for path in sources}:
+            candidates.update(path for path in directory.iterdir() if path.suffix.lower() in headers)
+        includes = [config.includes] if isinstance(config.includes, str) else config.includes
+        for include in includes:
+            directory = (self.root / include).resolve()
+            if is_project_file(directory):
+                candidates.update(path for path in directory.rglob("*") if path.suffix.lower() in headers)
+
+        files = sorted({
+            path.resolve() for path in candidates if path.is_file() and is_project_file(path.resolve())
+        })
+        if not files:
+            log.info("No C or C++ files found to format")
+            return
+
+        for path in files:
+            try:
+                subprocess.run([formatter, "-i", str(path)], cwd=self.root, check=True)
+            except (OSError, subprocess.CalledProcessError) as error:
+                log.error(f"Could not format {path.relative_to(self.root)}: {error}")
+        log.success(f"Formatted {len(files)} C/C++ file(s)")
 
     def _build(self, profile: str, build_dir: Path) -> Path:
         build_started = perf_counter()
@@ -595,21 +722,17 @@ class Project:
             log.error(f"Compiler not found: {self.compiler}")
 
         compiler = str(Path(compiler).absolute())
+        vcpkg_library_dir = None
+        if config.vcpkg_packages:
+            config, vcpkg_library_dir = self._vcpkg_build_config(config, compiler, profile)
 
-        sources_list = [config.sources] if isinstance(config.sources, str) else config.sources
-
-        sources = sorted({
-            file
-            for pattern in sources_list
-            for file in self.root.glob(pattern)
-            if file.is_file()
-        })
+        sources = self._source_files(config)
 
         if not sources:
             log.error("No sources found")
 
         compile_flags = get_compile_flags(config)
-        linker_flags = get_linker_flags(config)
+        linker_flags = get_linker_flags(config, vcpkg_library_dir=vcpkg_library_dir)
 
         # Build state
 
@@ -646,8 +769,16 @@ class Project:
                 compiled_sources.add(str(source))
 
         recompiled = bool(compilation_tasks)
+
         if recompiled:
-            state_file.unlink(missing_ok=True)
+            if "compiled_sources" in previous:
+                previous["compiled_sources"] = list(set(previous["compiled_sources"]) - {str(source) for source, _, _ in compilation_tasks})
+
+            state_file.write_text(
+                json.dumps(previous, indent=4),
+                encoding="utf-8"
+            )
+
             compile_sources(
                 compilation_tasks, compiler=compiler, root=self.root, build_started=build_started, show_commands=self.show_commands
             )
@@ -666,7 +797,15 @@ class Project:
 
         needs_link = recompiled or not executable.exists() or outputs.get(output_key) != link_state
         if needs_link:
-            state_file.unlink(missing_ok=True)
+            # state_file.unlink(missing_ok=True)
+
+            if "outputs" in previous:
+                previous["outputs"].pop(output_key)
+                state_file.write_text(
+                    json.dumps(previous, indent=4),
+                    encoding="utf-8"
+                )
+
             log.log(executable.name, prefix="LINKING", color=Color.PINK)
             link_objects(
                 objects, executable, linker_flags, compiler=compiler, root=self.root,
@@ -715,7 +854,7 @@ class Project:
         executable = self.build(profile)
 
         try:
-            result = subprocess.run([str(executable)], cwd=self.root)
+            result = subprocess.run([str(executable)], cwd=self.root, env=self._run_environment(profile))
         except OSError as error:
             log.error(f"Could not run {executable.name}: {error}")
         except KeyboardInterrupt:
@@ -735,7 +874,9 @@ class Project:
             log.error("Debugger not found: lldb")
         executable = self.build(profile)
         try:
-            result = subprocess.run([debugger, "--", str(executable)], cwd=self.root)
+            result = subprocess.run(
+                [debugger, "--", str(executable)], cwd=self.root, env=self._run_environment(profile)
+            )
         except OSError as error:
             log.error(f"Could not start LLDB: {error}")
         if result.returncode != 0:
@@ -752,7 +893,17 @@ class Project:
         name = f"Debug {self.name.strip() or 'main'}"
         if profile != "debug":
             name += f" ({profile})"
-        write_vscode_configuration(self.root, profile, name, executable, script)
+        compiler = shutil.which(self.compiler) or self.compiler
+        includes = [config.includes] if isinstance(config.includes, str) else list(config.includes)
+        if config.vcpkg_packages:
+            directory, _, triplet = self._vcpkg_paths(config, compiler)
+            includes.append(str(directory / "vcpkg_installed" / triplet / "include"))
+        compiler_args = get_compile_flags(replace(config, includes=[], definitions=[]))
+        write_vscode_configuration(
+            self.root, profile, name, executable, script, compiler=compiler,
+            standard=config.standard, includes=includes, definitions=config.definitions,
+            compiler_args=compiler_args,
+        )
 
     def cli(self):
         parser = argparse.ArgumentParser(
@@ -762,7 +913,7 @@ class Project:
 
         parser.add_argument(
             "command",
-            choices=["build", "run", "clean", "rebuild", "debug", "vscode"],
+            choices=["build", "run", "clean", "rebuild", "debug", "vscode", "deps", "format"],
             default="build",
             nargs="?",
             help="Action to perform"
@@ -775,9 +926,24 @@ class Project:
             help="Build profile",
         )
 
+        parser.add_argument(
+            "-v", "--verbose",
+            action="store_true",
+            help="Show compiler and linker commands"
+        )
+
         args = parser.parse_args()
 
+        if args.verbose:
+            self.show_commands = True
+
         match args.command:
+            case "format":
+                self.format(args.profile)
+
+            case "deps":
+                self.deps(args.profile)
+
             case "build":
                 self.build(args.profile)
 
@@ -796,4 +962,6 @@ class Project:
 
             case "vscode":
                 self.configure_vscode(args.profile)
+
+        
 
